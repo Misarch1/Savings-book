@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Savings Book</title>
+<meta name="claude:search" content="A savings book prototype for a village savings group. Add members, record their savings and see each balance and history. A simple ledger-style phone app.">
+<style>
+:root{color-scheme:light;--bg:#f7faf8;--ink:#14261f;--soft:#52665e;--line:#bcd3ca;--green:#0f6b4f;--on:#fff;--red:#b3413b;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--bg:#0f1a16;--ink:#e6f1ec;--soft:#9db4aa;--line:#2c4a3f;--green:#5cc9a0;--on:#06140f;--red:#ff8d84}}
+:root[data-theme="dark"]{color-scheme:dark;--bg:#0f1a16;--ink:#e6f1ec;--soft:#9db4aa;--line:#2c4a3f;--green:#5cc9a0;--on:#06140f;--red:#ff8d84}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.45 system-ui,sans-serif}
+main{max-width:30rem;margin:auto;padding:1rem}
+h1,h2{font-family:Georgia,serif;margin:.5rem 0}
+.total{border-bottom:3px double var(--green);padding-bottom:.75rem}
+.total b{display:block;font-size:2rem}
+.row{display:flex;justify-content:space-between;gap:1rem;width:100%;padding:.8rem 0;border:0;border-bottom:1px solid var(--line);background:none;color:inherit;font:inherit;text-align:left}
+input,select,textarea,.act{width:100%;font:inherit;padding:.75rem;margin-top:.5rem;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+.act{background:var(--green);color:var(--on);border:0;font-weight:600}
+.link{background:none;border:0;color:var(--green);font:inherit;padding:.5rem 0}
+small,p{color:var(--soft)}
+#msg{color:var(--red);position:sticky;top:env(safe-area-inset-top,0px);background:var(--bg)}
+a.act{display:block;text-align:center;text-decoration:none}
+label{display:block;margin-top:.5rem}label input{width:auto;margin-right:.5rem}
+</style>
+</head>
+<body>
+<main>
+<p id="msg" role="alert"></p>
+<div id="app"></div>
+</main>
+<script>
+const KEY='savingsbook-v2';
+const $=id=>document.getElementById(id);
+const say=t=>{$('msg').textContent=t};
+const money=n=>'UGX '+n.toLocaleString('en-UG');
+const esc=s=>String(s).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
+const when=t=>new Date(t).toLocaleString('en-GB');
+const names={saving:'Saving',loan:'Loan given',repay:'Repayment'};
+const sum=(m,t)=>m.entries.reduce((a,e)=>a+(e.type===t?e.amount:0),0);
+const saved=m=>sum(m,'saving'), owed=m=>sum(m,'loan')-sum(m,'repay');
+let db={officers:[],members:[]}, user=null, broken=false, armed='', hiddenAt=0;
+
+const valid=d=>d&&Array.isArray(d.officers)&&d.officers.length&&d.officers.every(o=>o.name&&o.salt&&o.hash)&&Array.isArray(d.members)&&d.members.every(m=>typeof m.name==='string'&&typeof m.phone==='string'&&Array.isArray(m.entries)&&m.entries.every(e=>names[e.type]&&Number.isInteger(e.amount)));
+function read(){
+  const raw=localStorage.getItem(KEY);
+  if(!raw)return {officers:[],members:[]};
+  const d=JSON.parse(raw);
+  if(!valid(d))throw 0;
+  return d;
+}
+function change(fn){
+  if(broken)return false;
+  try{const d=read();fn(d);localStorage.setItem(KEY,JSON.stringify(d));db=d;say('');return true;}
+  catch(e){say('Not saved. Check the phone’s storage and browser settings.');return false;}
+}
+// Ask for a second tap before anything permanent
+function sure(btn,key,text){
+  if(armed===key){armed='';return true;}
+  armed=key;btn.textContent=text;return false;
+}
+function show(html,actions){
+  armed='';$('app').innerHTML=html;scrollTo(0,0);
+  for(const [id,fn] of Object.entries(actions||{}))if($(id))$(id).onclick=e=>fn(e.currentTarget);
+}
+const field=(id,label,type='text')=>`<input id="${id}" type="${type}" placeholder="${label}" aria-label="${label}" autocomplete="off"${type==='password'?' inputmode="numeric"':''}>`;
+const button=(id,text)=>`<button class="act" id="${id}">${text}</button>`;
+const back='<button class="link" id="back">Back</button>';
+
+async function hash(pin,salt){
+  const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(salt+pin));
+  return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');
+}
+async function addOfficer(){
+  const name=$('oname').value.trim(), pin=$('opin').value;
+  if(!name||!/^\d{4,8}$/.test(pin)){say('Enter a name and a PIN of 4 to 8 digits.');return false;}
+  if(db.officers.some(o=>o.name===name)){say('That officer name is already used.');return false;}
+  const salt=String(Math.random()).slice(2);
+  const h=await hash(pin,salt);
+  return change(d=>d.officers.push({name,salt,hash:h}))&&name;
+}
+
+function setup(){
+  show(`<h1>Set up the savings book</h1><p>Create the first officer. Keep the PIN safe: it cannot be recovered.</p>
+  ${field('oname','Officer name')}${field('opin','New PIN','password')}${button('go','Start')}
+  <button class="link" id="res">Restore from a backup</button>`,
+  {go:async()=>{const n=await addOfficer();if(n){user=n;home();}},res:()=>restore(setup)});
+}
+function lock(){
+  user=null;
+  show(`<h1>Savings book</h1><select id="who" aria-label="Officer">${db.officers.map((o,i)=>`<option value="${i}">${esc(o.name)}</option>`).join('')}</select>
+  ${field('pin','PIN','password')}${button('go','Unlock')}`,
+  {go:async()=>{const o=db.officers[$('who').value];
+    if(await hash($('pin').value,o.salt)!==o.hash)return say('Wrong PIN.');
+    user=o.name;say('');home();}});
+}
+
+function home(){
+  const ms=db.members, all=f=>ms.reduce((a,m)=>a+f(m),0);
+  show(`<h1>Savings book</h1><small>Signed in as ${esc(user)}</small>
+  <div class="total">Group savings<b>${money(all(saved))}</b>Loans outstanding: ${money(all(owed))}</div>
+  ${ms.map((m,i)=>`<button class="row" data-i="${i}"><span>${esc(m.name)}</span><span>${money(saved(m))}</span></button>`).join('')||'<p>No members yet.</p>'}
+  ${button('meet','Meeting summary and SMS')}
+  <h2>Add member</h2>${field('name','Name')}${field('phone','Phone number','tel')}
+  <label><input type="checkbox" id="ok">Member agrees to receive SMS</label>${button('add','Add member')}
+  <p><button class="link" id="off">Officers</button> · <button class="link" id="bak">Back up</button> · <button class="link" id="res">Restore</button> · <button class="link" id="out">Lock</button></p>`,
+  {meet:meeting,off:officers,bak:backup,res:()=>restore(home),out:lock,add:()=>{
+    const name=$('name').value.trim(), phone=$('phone').value.replace(/\s/g,''), sms=$('ok').checked;
+    if(!name||!/^\+?\d{9,15}$/.test(phone))return say('Enter a name and a valid phone number.');
+    if(change(d=>d.members.push({name,phone,sms,entries:[]})))home();
+  }});
+  document.querySelectorAll('[data-i]').forEach(b=>b.onclick=()=>member(+b.dataset.i));
+}
+
+function member(i){
+  const m=db.members[i];
+  const undone=new Set(m.entries.filter(e=>e.fixes!==undefined).map(e=>e.fixes));
+  show(`${back}<h1>${esc(m.name)}</h1><small>${esc(m.phone)}</small>
+  <div class="total">Savings<b>${money(saved(m))}</b>Loan balance: ${money(owed(m))}</div>
+  <select id="type" aria-label="Entry type">${Object.entries(names).map(([k,v])=>`<option value="${k}">${v}</option>`).join('')}</select>
+  ${field('amt','Amount (UGX)','number')}${button('rec','Record')}
+  <h2>History</h2>${m.entries.map((e,n)=>`<div class="row"><span>${n+1}. ${e.fixes===undefined?names[e.type]:'Correction of '+(e.fixes+1)+': '+esc(e.note)}<br><small>${when(e.at)}, ${esc(e.by)}</small></span><span>${money(e.amount)}${e.fixes===undefined&&!undone.has(n)?`<br><button class="link" data-n="${n}">Correct</button>`:''}</span></div>`).reverse().join('')||'<p>No entries yet.</p>'}`,
+  {back:home,rec:btn=>{
+    const type=$('type').value, amount=Number($('amt').value);
+    if(!Number.isInteger(amount)||amount<=0)return say('Enter a whole amount above zero.');
+    if(type==='repay'&&amount>owed(m))return say('Repayment is more than the loan balance.');
+    say('');
+    if(!sure(btn,type+amount,'Tap again: '+names[type]+' '+money(amount)))return;
+    if(change(d=>d.members[i].entries.push({type,amount,at:Date.now(),by:user})))member(i);
+  }});
+  $('amt').oninput=$('type').onchange=()=>{armed='';$('rec').textContent='Record';};
+  document.querySelectorAll('[data-n]').forEach(b=>b.onclick=()=>fix(i,+b.dataset.n));
+}
+function fix(i,n){
+  const m=db.members[i], e=m.entries[n];
+  show(`${back}<h1>Correct entry ${n+1}</h1><p>This cancels ${names[e.type].toLowerCase()} of ${money(e.amount)}. Both lines stay in the history. Then record the right amount.</p>
+  ${field('why','Reason')}${button('go','Cancel this entry')}`,
+  {back:()=>member(i),go:btn=>{
+    const note=$('why').value.trim();
+    if(!note)return say('Write the reason.');
+    if(owed({entries:[...m.entries,{type:e.type,amount:-e.amount}]})<0)return say('Correct the repayment first. This would make the loan balance negative.');
+    if(!sure(btn,'fix','Tap again to confirm'))return;
+    if(change(d=>d.members[i].entries.push({type:e.type,amount:-e.amount,fixes:n,note,at:Date.now(),by:user})))member(i);
+  }});
+}
+
+function meeting(){
+  const today=new Date().toDateString(), ios=/iPhone|iPad/.test(navigator.userAgent);
+  const rows=db.members.map(m=>{
+    const now=saved({entries:m.entries.filter(e=>new Date(e.at).toDateString()===today)});
+    const text=`Savings book ${new Date().toLocaleDateString('en-GB')}. Saved today: ${money(now)}. Total savings: ${money(saved(m))}. Loan balance: ${money(owed(m))}.`;
+    return `<p>${esc(m.name)}: ${esc(text)}</p>`+(m.sms?`<a class="act" href="sms:${esc(m.phone)}${ios?'&':'?'}body=${encodeURIComponent(text)}">Open SMS to ${esc(m.name)}</a>`:'<small>No SMS consent. Read it to them.</small>');
+  }).join('');
+  show(`${back}<h1>Meeting summary</h1><p>Tap each button, then press Send in your messages app.</p>${rows||'<p>No members yet.</p>'}`,{back:home});
+}
+function officers(){
+  show(`${back}<h1>Officers</h1>${db.officers.map(o=>`<p>${esc(o.name)}</p>`).join('')}
+  ${field('oname','Officer name')}${field('opin','New PIN','password')}${button('go','Add officer')}`,
+  {back:home,go:async()=>{if(await addOfficer())officers();}});
+}
+function backup(){
+  show(`${back}<h1>Back up</h1><p>Copy all of this text and keep it off this phone, for example in an email to a trusted officer. It contains members’ private records.</p>
+  <textarea id="data" rows="8" readonly></textarea>${button('copy','Copy backup')}`,
+  {back:home,copy:async()=>{$('data').select();try{await navigator.clipboard.writeText($('data').value);say('Copied. Now paste it somewhere safe.');}catch(e){say('Select the text and copy it by hand.');}}});
+  $('data').value=JSON.stringify(db);
+}
+function restore(cancel){
+  show(`${back}<h1>Restore</h1><p>Paste a backup. It replaces everything in this app.</p><textarea id="data" rows="8" aria-label="Backup text"></textarea>${button('go','Restore')}`,
+  {back:cancel,go:btn=>{
+    let d;try{d=JSON.parse($('data').value);}catch(e){}
+    if(!valid(d))return say('That is not a complete backup.');
+    if(!sure(btn,'res','Tap again to replace all records'))return;
+    if(change(x=>Object.assign(x,d)))lock();
+  }});
+}
+
+// Lock after two minutes away from the app
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden)hiddenAt=Date.now();
+  else if(user&&Date.now()-hiddenAt>120000)lock();
+});
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+try{db=read();db.officers.length?lock():setup();}
+catch(e){broken=true;say('Saved records could not be read. They have been left untouched. Do not clear the browser data; get help first.');}
+</script>
+</body>
+</html>
